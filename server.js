@@ -6,6 +6,7 @@ const { Pool } = require("pg");
 const session = require("express-session");
 const connectPgSimple = require("connect-pg-simple");
 const { createProductionDatabaseConfig } = require("./scripts/database-config");
+const { logSafeEvent } = require("./safe-logger");
 const PgSession = connectPgSimple(session);
 
 const HOST = "0.0.0.0";
@@ -27,7 +28,7 @@ async function initializeDatabase(pool, logger = console) {
     )
   `);
 
-  logger.log("Neon PostgreSQL businesses table is ready.");
+  logSafeEvent(logger, "databaseReady");
 }
 
 function createApplication({
@@ -346,7 +347,7 @@ async function startServer({
 
 if (require.main === module) {
   startServer().catch(error => {
-    console.error("Server startup failed:", error.message);
+    logSafeEvent(console, "startupFailed");
     process.exitCode = 1;
   });
 }
