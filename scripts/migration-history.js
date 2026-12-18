@@ -23,6 +23,14 @@ function validateAppliedHistory(versions) {
     );
   }
 
+  const positions = versions.map((version) => APPROVED_MIGRATIONS.indexOf(version));
+
+  if (positions.some((position, index) => index > 0 && position < positions[index - 1])) {
+    throw new Error(
+      "Migration history entries are not in approved order. No migration was applied."
+    );
+  }
+
   const applied = new Set(versions);
 
   for (let i = 0; i < APPROVED_MIGRATIONS.length; i++) {

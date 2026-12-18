@@ -50,7 +50,7 @@ async function readMigrationHistory(connection) {
   }
 
   const history = await connection.query(
-    "SELECT version FROM public.schema_migrations"
+    "SELECT version FROM public.schema_migrations ORDER BY version"
   );
 
   const appliedVersions = history.rows.map((row) => row.version);

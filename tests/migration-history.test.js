@@ -14,7 +14,8 @@ test("accepts approved migrations in order", () => {
   assert.equal(
     validateAppliedHistory([
       "001_accounts_and_spotlight",
-      "002_business_listing_moderation"
+      "002_business_listing_moderation",
+      "003_admin_login_rate_limits"
     ]),
     true
   );
@@ -31,6 +32,17 @@ test("rejects migration 002 recorded without migration 001", () => {
   assert.throws(
     () => validateAppliedHistory(["002_business_listing_moderation"]),
     /Inconsistent migration history/
+  );
+});
+
+test("rejects approved migrations recorded out of order", () => {
+  assert.throws(
+    () => validateAppliedHistory([
+      "001_accounts_and_spotlight",
+      "003_admin_login_rate_limits",
+      "002_business_listing_moderation"
+    ]),
+    /not in approved order/
   );
 });
 
