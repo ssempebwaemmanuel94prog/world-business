@@ -2,7 +2,8 @@
 
 const APPROVED_MIGRATIONS = Object.freeze([
   "001_accounts_and_spotlight",
-  "002_business_listing_moderation"
+  "002_business_listing_moderation",
+  "003_admin_login_rate_limits"
 ]);
 
 function getPendingMigrations(appliedVersions) {

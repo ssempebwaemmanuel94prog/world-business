@@ -4,6 +4,7 @@ const { validateAppliedHistory } = require("./migration-history");
 
 const MIGRATION_001 = "001_accounts_and_spotlight";
 const MIGRATION_002 = "002_business_listing_moderation";
+const MIGRATION_003 = "003_admin_login_rate_limits";
 
 const TABLES_001 = Object.freeze({
   users: {
@@ -149,6 +150,31 @@ const INDEX_002 = [
   "idx_businesses_listing_status",
   "businesses",
   "listing_status, created_at DESC"
+];
+
+const TABLES_003 = Object.freeze({
+  admin_login_rate_limits: {
+    id: ["bigint", "NO", "nextval('admin_login_rate_limits_id_seq'::regclass)"],
+    identifier_type: ["text", "NO", null],
+    identifier_hash: ["text", "NO", null],
+    attempt_count: ["integer", "NO", null],
+    window_started_at: ["timestamp with time zone", "NO", null],
+    updated_at: ["timestamp with time zone", "NO", null],
+    expires_at: ["timestamp with time zone", "NO", null]
+  }
+});
+
+const CHECKS_003 = [
+  ["admin_login_rate_limits", "admin_login_rate_limits_identifier_type_check", "identifier_type", "CHECK (identifier_type IN ('ip', 'email'))"],
+  ["admin_login_rate_limits", "admin_login_rate_limits_identifier_hash_check", "identifier_hash", "CHECK (identifier_hash ~ '^[0-9a-f]{64}$')"],
+  ["admin_login_rate_limits", "admin_login_rate_limits_attempt_count_check", "attempt_count", "CHECK (attempt_count BETWEEN 1 AND 10)"],
+  ["admin_login_rate_limits", "admin_login_rate_limits_expiry_check", ["expires_at", "window_started_at"], "CHECK (expires_at > window_started_at)"]
+];
+
+const UNIQUE_003 = [
+  "admin_login_rate_limits",
+  "admin_login_rate_limits_identifier_unique",
+  ["identifier_type", "identifier_hash"]
 ];
 
 function fail(message) {
@@ -320,7 +346,8 @@ function validateForeignKeys(constraints, definitions) {
 }
 
 function validateCheckConstraints(constraints, definitions) {
-  for (const [table, name, column, expectedDefinition] of definitions) {
+  for (const [table, name, columns, expectedDefinition] of definitions) {
+    const requiredColumns = Array.isArray(columns) ? columns : [columns];
     const constraint = constraints.find(
       (row) =>
         row.table_name === table &&
@@ -330,11 +357,13 @@ function validateCheckConstraints(constraints, definitions) {
 
     if (
       !constraint ||
-      !normalizeColumns(constraint.columns).includes(column) ||
+      !requiredColumns.every((column) =>
+        normalizeColumns(constraint.columns).includes(column)
+      ) ||
       normalizeCheckDefinition(constraint.definition) !==
         normalizeCheckDefinition(expectedDefinition)
     ) {
-      fail(`${table}.${column} CHECK constraint ${name} is missing or incorrect.`);
+      fail(`${table}.${requiredColumns.join(",")} CHECK constraint ${name} is missing or incorrect.`);
     }
   }
 }
@@ -499,6 +528,128 @@ async function validateMigration002(connection, tableNames) {
   validateIndex(indexResult.rows, INDEX_002);
 }
 
+function validateMigration003Index(indexRows) {
+  const name = "idx_admin_login_rate_limits_expires_at";
+  const table = "admin_login_rate_limits";
+  const index = indexRows.find((row) => row.index_name === name);
+
+  if (!index || index.table_name !== table) {
+    fail(`${table} index ${name} is missing or belongs to the wrong table.`);
+  }
+
+  if (
+    index.is_unique !== false ||
+    index.is_valid !== true ||
+    index.is_ready !== true ||
+    index.is_not_partial !== true ||
+    index.has_no_included_columns !== true ||
+    !sameArray(index.columns, ["expires_at"])
+  ) {
+    fail(
+      `${table} index ${name} has incorrect columns or index properties.`
+    );
+  }
+}
+
+async function validateMigration003(connection, tableNames) {
+  const table = "admin_login_rate_limits";
+
+  if (!tableNames.has(table)) {
+    fail(`public.${table} table is missing.`);
+  }
+
+  const columns = await getColumns(connection, table);
+  validateColumnRows(table, columns, TABLES_003[table]);
+
+  const constraintResult = await connection.query(
+    `SELECT tbl.relname AS table_name,
+            con.conname AS constraint_name,
+            con.contype AS constraint_type,
+            COALESCE(
+              array_agg(att.attname ORDER BY key_column.ordinality)
+                FILTER (WHERE key_column.attnum IS NOT NULL),
+              ARRAY[]::text[]
+            ) AS columns,
+            ref_tbl.relname AS referenced_table,
+            COALESCE(
+              array_agg(ref_att.attname ORDER BY key_column.ordinality)
+                FILTER (WHERE ref_att.attname IS NOT NULL),
+              ARRAY[]::text[]
+            ) AS referenced_columns,
+            con.confdeltype AS delete_action,
+            pg_get_constraintdef(con.oid, true) AS definition
+     FROM pg_constraint con
+     JOIN pg_class tbl ON tbl.oid = con.conrelid
+     JOIN pg_namespace ns ON ns.oid = tbl.relnamespace
+     LEFT JOIN LATERAL unnest(con.conkey) WITH ORDINALITY
+       AS key_column(attnum, ordinality) ON TRUE
+     LEFT JOIN pg_attribute att
+       ON att.attrelid = tbl.oid AND att.attnum = key_column.attnum
+     LEFT JOIN pg_class ref_tbl ON ref_tbl.oid = con.confrelid
+     LEFT JOIN LATERAL unnest(con.confkey) WITH ORDINALITY
+       AS ref_key(attnum, ordinality)
+       ON ref_key.ordinality = key_column.ordinality
+     LEFT JOIN pg_attribute ref_att
+       ON ref_att.attrelid = ref_tbl.oid AND ref_att.attnum = ref_key.attnum
+     WHERE ns.nspname = 'public' AND tbl.relname = $1
+     GROUP BY tbl.relname, con.oid, ref_tbl.relname`,
+    [table]
+  );
+
+  const constraints = constraintResult.rows;
+
+  validatePrimaryKeys(constraints, [table]);
+  validateCheckConstraints(constraints, CHECKS_003);
+
+  const unique = constraints.find(
+    (row) =>
+      row.table_name === UNIQUE_003[0] &&
+      row.constraint_name === UNIQUE_003[1] &&
+      row.constraint_type === "u"
+  );
+
+  if (!unique || !sameArray(unique.columns, UNIQUE_003[2])) {
+    fail(`${table} unique constraint ${UNIQUE_003[1]} is missing or incorrect.`);
+  }
+
+  const indexResult = await connection.query(
+    `SELECT idx.relname AS index_name,
+            tbl.relname AS table_name,
+            i.indisunique AS is_unique,
+            i.indisvalid AS is_valid,
+            i.indisready AS is_ready,
+            (i.indpred IS NULL) AS is_not_partial,
+            (i.indnatts = i.indnkeyatts) AS has_no_included_columns,
+            COALESCE(
+              array_agg(att.attname::text ORDER BY key_column.ordinality)
+                FILTER (
+                  WHERE key_column.attnum > 0
+                    AND att.attname IS NOT NULL
+                ),
+              ARRAY[]::text[]
+            ) AS columns
+     FROM pg_index i
+     JOIN pg_class idx ON idx.oid = i.indexrelid
+     JOIN pg_class tbl ON tbl.oid = i.indrelid
+     JOIN pg_namespace ns ON ns.oid = tbl.relnamespace
+     LEFT JOIN LATERAL unnest(i.indkey) WITH ORDINALITY
+       AS key_column(attnum, ordinality)
+       ON key_column.ordinality <= i.indnkeyatts
+     LEFT JOIN pg_attribute att
+       ON att.attrelid = tbl.oid AND att.attnum = key_column.attnum
+     WHERE ns.nspname = 'public'
+       AND idx.relname = $1
+       AND tbl.relname = $2
+     GROUP BY idx.relname, tbl.relname, i.indexrelid,
+              i.indisunique, i.indisvalid, i.indisready,
+              (i.indpred IS NULL),
+              (i.indnatts = i.indnkeyatts)`,
+    ["idx_admin_login_rate_limits_expires_at", table]
+  );
+
+  validateMigration003Index(indexResult.rows);
+}
+
 async function validateMigrationIntegrity(connection, appliedVersions) {
   if (!connection || typeof connection.query !== "function") {
     throw new TypeError("A database connection with a query method is required.");
@@ -527,6 +678,9 @@ async function validateMigrationIntegrity(connection, appliedVersions) {
     await validateMigration002(connection, tableNames);
   }
 
+  if (appliedVersions.includes(MIGRATION_003)) {
+    await validateMigration003(connection, tableNames);
+  }
   return true;
 }
 

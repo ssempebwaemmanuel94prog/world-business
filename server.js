@@ -7,6 +7,7 @@ const session = require("express-session");
 const connectPgSimple = require("connect-pg-simple");
 const { createProductionDatabaseConfig } = require("./scripts/database-config");
 const { logSafeEvent } = require("./safe-logger");
+const { validateAppUrl, isSameOriginRequest } = require("./scripts/admin-origin");
 const PgSession = connectPgSimple(session);
 
 const HOST = "0.0.0.0";
@@ -34,6 +35,8 @@ async function initializeDatabase(pool, logger = console) {
 function createApplication({
   pool,
   sessionSecret,
+  appUrl,
+  logger = console,
   nodeEnv = process.env.NODE_ENV,
   sessionStoreFactory = sharedPool => new PgSession({
     pool: sharedPool,
@@ -49,7 +52,19 @@ function createApplication({
     throw new Error("SESSION_SECRET environment variable is missing.");
   }
 
+  let appOrigin = null;
+
+  if (nodeEnv === "production") {
+    appOrigin = validateAppUrl(appUrl);
+
+    if (appOrigin !== "https://world-business.onrender.com") {
+      throw new Error("APP_URL is not approved for production.");
+    }
+  }
+
   const app = express();
+
+  app.set("worldLinkAppOrigin", appOrigin);
 
 app.use(express.static(path.join(__dirname, "public")));
 
@@ -143,7 +158,7 @@ app.get("/api/businesses", async (req, res) => {
 
     res.json({ businesses: result.rows });
   } catch (error) {
-    console.error("Business listing error:", error.message);
+    logSafeEvent(logger, "publicBusinessRetrievalFailed");
 
     res.status(500).json({
       error: "Unable to retrieve business listings."
@@ -152,6 +167,15 @@ app.get("/api/businesses", async (req, res) => {
 });
 
 app.post("/api/businesses", async (req, res) => {
+  if (
+    nodeEnv === "production" &&
+    !isSameOriginRequest(req, app.get("worldLinkAppOrigin"))
+  ) {
+    return res.status(403).json({
+      error: "Request origin is not allowed."
+    });
+  }
+
   if (!req.body || typeof req.body !== "object" || Array.isArray(req.body)) {
     return res.status(400).json({
       error: "Please submit valid business information."
@@ -285,7 +309,7 @@ app.post("/api/businesses", async (req, res) => {
       businessId: result.rows[0].id
     });
   } catch (error) {
-    console.error("Registration error:", error.message);
+    logSafeEvent(logger, "businessRegistrationFailed");
 
     res.status(500).json({
       error: "Registration could not be completed."
@@ -304,8 +328,19 @@ async function startServer({
   logger = console,
   sessionStoreFactory
 } = {}) {
-  if (typeof env.SESSION_SECRET !== "string" || env.SESSION_SECRET.length === 0) {
+  if (
+    typeof env.SESSION_SECRET !== "string" ||
+    env.SESSION_SECRET.length === 0
+  ) {
     throw new Error("SESSION_SECRET environment variable is missing.");
+  }
+
+  if (env.NODE_ENV === "production") {
+    const configuredOrigin = validateAppUrl(env.APP_URL);
+
+    if (configuredOrigin !== "https://world-business.onrender.com") {
+      throw new Error("APP_URL is not approved for production.");
+    }
   }
 
   const databaseConfig = createProductionDatabaseConfig(env.DATABASE_URL);
@@ -315,7 +350,9 @@ async function startServer({
     const appOptions = {
       pool,
       sessionSecret: env.SESSION_SECRET,
-      nodeEnv: env.NODE_ENV
+      appUrl: env.APP_URL,
+      nodeEnv: env.NODE_ENV,
+      logger
     };
 
     if (sessionStoreFactory) {

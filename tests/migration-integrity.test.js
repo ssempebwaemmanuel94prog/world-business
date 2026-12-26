@@ -370,11 +370,72 @@ const migration002Indexes = [
   }
 ];
 
+const migration003ColumnDefinitions = {
+  id: ["bigint", "NO", "nextval('admin_login_rate_limits_id_seq'::regclass)"],
+  identifier_type: ["text", "NO", null],
+  identifier_hash: ["text", "NO", null],
+  attempt_count: ["integer", "NO", null],
+  window_started_at: ["timestamp with time zone", "NO", null],
+  updated_at: ["timestamp with time zone", "NO", null],
+  expires_at: ["timestamp with time zone", "NO", null]
+};
+
+const migration003Constraints = [
+  {
+    table_name: "admin_login_rate_limits",
+    constraint_name: "admin_login_rate_limits_pkey",
+    constraint_type: "p",
+    columns: ["id"],
+    definition: "PRIMARY KEY (id)"
+  },
+  ...[
+    ["admin_login_rate_limits_identifier_type_check", ["identifier_type"], "CHECK (identifier_type IN ('ip', 'email'))"],
+    ["admin_login_rate_limits_identifier_hash_check", ["identifier_hash"], "CHECK (identifier_hash ~ '^[0-9a-f]{64}$')"],
+    ["admin_login_rate_limits_attempt_count_check", ["attempt_count"], "CHECK (attempt_count BETWEEN 1 AND 10)"],
+    ["admin_login_rate_limits_expiry_check", ["expires_at", "window_started_at"], "CHECK (expires_at > window_started_at)"]
+  ].map(([constraint_name, columns, definition]) => ({
+    table_name: "admin_login_rate_limits",
+    constraint_name,
+    constraint_type: "c",
+    columns,
+    definition
+  })),
+  {
+    table_name: "admin_login_rate_limits",
+    constraint_name: "admin_login_rate_limits_identifier_unique",
+    constraint_type: "u",
+    columns: ["identifier_type", "identifier_hash"],
+    definition: "UNIQUE (identifier_type, identifier_hash)"
+  }
+];
+
+const migration003Indexes = [
+  {
+    index_name: "idx_admin_login_rate_limits_expires_at",
+    table_name: "admin_login_rate_limits",
+    index_definition: "CREATE INDEX idx_admin_login_rate_limits_expires_at ON public.admin_login_rate_limits (expires_at)"
+  }
+];
+
+const migration003IndexCatalog = [
+  {
+    index_name: "idx_admin_login_rate_limits_expires_at",
+    table_name: "admin_login_rate_limits",
+    is_unique: false,
+    is_valid: true,
+    is_ready: true,
+    is_not_partial: true,
+    has_no_included_columns: true,
+    columns: ["expires_at"]
+  }
+];
+
 function makeConnection(options = {}) {
   const tables = options.tables || [
     ...requiredTables,
     "businesses",
-    "schema_migrations"
+    "schema_migrations",
+    ...(options.includeMigration003 ? ["admin_login_rate_limits"] : [])
   ];
 
   const columns = Object.fromEntries(
@@ -419,6 +480,17 @@ function makeConnection(options = {}) {
     }));
   }
 
+  if (options.includeMigration003) {
+    columns.admin_login_rate_limits = Object.entries(
+      migration003ColumnDefinitions
+    ).map(([column_name, definition]) => ({
+      column_name,
+      data_type: definition[0],
+      is_nullable: definition[1],
+      column_default: definition[2]
+    }));
+  }
+
   for (const [table, rows] of Object.entries(options.columns || {})) {
     columns[table] = rows.map((column_name) => ({
       ...(columns[table] || []).find(
@@ -439,12 +511,14 @@ function makeConnection(options = {}) {
 
   const constraints = options.constraints || [
     ...expectedConstraints,
-    ...(options.includeMigration002 ? migration002Constraints : [])
+    ...(options.includeMigration002 ? migration002Constraints : []),
+    ...(options.includeMigration003 ? migration003Constraints : [])
   ];
 
   const indexes = options.indexes || [
     ...expectedIndexes,
-    ...(options.includeMigration002 ? migration002Indexes : [])
+    ...(options.includeMigration002 ? migration002Indexes : []),
+    ...(options.includeMigration003 ? migration003Indexes : [])
   ];
 
   return {
@@ -472,6 +546,14 @@ function makeConnection(options = {}) {
         return { rows: constraints };
       }
 
+      if (/\bFROM pg_index\s/i.test(normalized)) {
+        return {
+          rows: options.indexCatalog === undefined
+            ? migration003IndexCatalog
+            : options.indexCatalog
+        };
+      }
+
       if (normalized.includes("FROM pg_indexes")) {
         return { rows: indexes };
       }
@@ -485,6 +567,11 @@ const applied001 = ["001_accounts_and_spotlight"];
 const applied002 = [
   ...applied001,
   "002_business_listing_moderation"
+];
+
+const applied003 = [
+  ...applied002,
+  "003_admin_login_rate_limits"
 ];
 
 test("rejects recorded migration 001 when public.users is missing", async () => {
@@ -1195,6 +1282,15 @@ test("accepts a complete schema when migrations 001 and 002 are recorded", async
   await validateMigrationIntegrity(connection, applied002);
 });
 
+test("accepts a complete schema when migrations 001, 002 and 003 are recorded", async () => {
+  const connection = makeConnection({
+    includeMigration002: true,
+    includeMigration003: true
+  });
+
+  await validateMigrationIntegrity(connection, applied003);
+});
+
 for (const columnName of migration002Columns) {
   test(`rejects recorded migration 002 when businesses.${columnName} is missing`, async () => {
     const businessColumns = [
@@ -1397,3 +1493,190 @@ test("rejects recorded migration 002 when the publication index omits descending
     /index/i
   );
 });
+
+
+// M003 integrity rejection cases
+const migration003BaseConstraints = [
+  ...expectedConstraints,
+  ...migration002Constraints,
+  ...migration003Constraints
+];
+
+const migration003BaseIndexes = [
+  ...expectedIndexes,
+  ...migration002Indexes,
+  ...migration003Indexes
+];
+
+const migration003RejectionCases = [
+  {
+    name: "missing rate-limit table",
+    options: {
+      tables: [...requiredTables, "businesses", "schema_migrations"]
+    }
+  },
+  {
+    name: "missing expires_at column",
+    options: {
+      columns: {
+        admin_login_rate_limits: Object.keys(migration003ColumnDefinitions)
+          .filter((column) => column !== "expires_at")
+      }
+    }
+  },
+  {
+    name: "incorrect attempt_count data type",
+    options: {
+      columnDefinitions: {
+        admin_login_rate_limits: {
+          attempt_count: { data_type: "text" }
+        }
+      }
+    }
+  },
+  {
+    name: "missing identifier-type CHECK constraint",
+    options: {
+      constraints: migration003BaseConstraints.filter(
+        (row) => row.constraint_name !== "admin_login_rate_limits_identifier_type_check"
+      )
+    }
+  },
+  {
+    name: "altered identifier-hash CHECK constraint",
+    options: {
+      constraints: migration003BaseConstraints.map((row) =>
+        row.constraint_name === "admin_login_rate_limits_identifier_hash_check"
+          ? { ...row, definition: "CHECK (identifier_hash IS NOT NULL)" }
+          : row
+      )
+    }
+  },
+  {
+    name: "missing primary key",
+    options: {
+      constraints: migration003BaseConstraints.filter(
+        (row) => row.constraint_name !== "admin_login_rate_limits_pkey"
+      )
+    }
+  },
+  {
+    name: "incorrect unique-constraint column order",
+    options: {
+      constraints: migration003BaseConstraints.map((row) =>
+        row.constraint_name === "admin_login_rate_limits_identifier_unique"
+          ? { ...row, columns: ["identifier_hash", "identifier_type"] }
+          : row
+      )
+    }
+  },
+  {
+    name: "missing attempt-count CHECK constraint",
+    options: {
+      constraints: migration003BaseConstraints.filter(
+        (row) => row.constraint_name !== "admin_login_rate_limits_attempt_count_check"
+      )
+    }
+  },
+  {
+    name: "missing expiry CHECK constraint",
+    options: {
+      constraints: migration003BaseConstraints.filter(
+        (row) => row.constraint_name !== "admin_login_rate_limits_expiry_check"
+      )
+    }
+  },
+  {
+    name: "missing identifier UNIQUE constraint",
+    options: {
+      constraints: migration003BaseConstraints.filter(
+        (row) => row.constraint_name !== "admin_login_rate_limits_identifier_unique"
+      )
+    }
+  },
+  {
+    name: "incorrect primary-key column",
+    options: {
+      constraints: migration003BaseConstraints.map((row) =>
+        row.constraint_name === "admin_login_rate_limits_pkey"
+          ? { ...row, columns: ["identifier_type"] }
+          : row
+      )
+    }
+  },
+  {
+    name: "missing expiry index",
+    options: {
+      indexCatalog: []
+    }
+  },
+  {
+    name: "expiry index uses the wrong column",
+    options: {
+      indexCatalog: migration003IndexCatalog.map((row) => ({
+        ...row,
+        columns: ["updated_at"]
+      }))
+    }
+  },
+  {
+    name: "expiry index is unique",
+    options: {
+      indexCatalog: migration003IndexCatalog.map((row) => ({
+        ...row,
+        is_unique: true
+      }))
+    }
+  },
+  {
+    name: "expiry index is invalid",
+    options: {
+      indexCatalog: migration003IndexCatalog.map((row) => ({
+        ...row,
+        is_valid: false
+      }))
+    }
+  },
+  {
+    name: "expiry index is not ready",
+    options: {
+      indexCatalog: migration003IndexCatalog.map((row) => ({
+        ...row,
+        is_ready: false
+      }))
+    }
+  },
+  {
+    name: "expiry index is partial",
+    options: {
+      indexCatalog: migration003IndexCatalog.map((row) => ({
+        ...row,
+        is_not_partial: false
+      }))
+    }
+  },
+  {
+    name: "expiry index has included columns",
+    options: {
+      indexCatalog: migration003IndexCatalog.map((row) => ({
+        ...row,
+        has_no_included_columns: false
+      }))
+    }
+  }
+];
+
+for (const scenario of migration003RejectionCases) {
+  test(`rejects recorded migration 003 with ${scenario.name}`, async () => {
+    const connection = makeConnection({
+      includeMigration002: true,
+      includeMigration003: true,
+      ...scenario.options
+    });
+
+    await assert.rejects(
+      validateMigrationIntegrity(connection, applied003),
+      /admin_login_rate_limits|column|constraint|index|table/i
+    );
+  });
+}
