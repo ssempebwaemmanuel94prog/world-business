@@ -367,7 +367,169 @@ test("POST /api/businesses returns a generic error when insertion fails", async 
   });
 });
 
+
+test("POST /api/businesses rejects foreign and missing production origins", async () => {
+  for (const origin of ["https://attacker.example", null]) {
+    const pool = makePool();
+    const app = makeApp(pool, {
+      nodeEnv: "production",
+      appUrl: "https://world-business.onrender.com"
+    });
+
+    await withHttpServer(app, async baseUrl => {
+      const headers = { "Content-Type": "application/json" };
+      if (origin !== null) headers.Origin = origin;
+
+      const response = await fetch(`${baseUrl}/api/businesses`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify(VALID_BUSINESS)
+      });
+
+      assert.equal(response.status, 403);
+      assert.deepEqual(await response.json(), {
+        error: "Request origin is not allowed."
+      });
+    });
+
+    assert.equal(pool.calls.length, 0);
+  }
+});
+
+test("POST /api/businesses accepts the approved production origin", async () => {
+  const pool = makePool(async () => ({
+    rows: [{ id: "42" }]
+  }));
+
+  const app = makeApp(pool, {
+    nodeEnv: "production",
+    appUrl: "https://world-business.onrender.com"
+  });
+
+  await withHttpServer(app, async baseUrl => {
+    const response = await fetch(`${baseUrl}/api/businesses`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Origin: "https://world-business.onrender.com"
+      },
+      body: JSON.stringify(VALID_BUSINESS)
+    });
+
+    assert.equal(response.status, 201);
+  });
+
+  assert.equal(pool.calls.length, 1);
+});
+
 // Server startup tests
+
+
+test("startServer rejects a missing production APP_URL before creating a pool", async () => {
+  let poolCreated = false;
+
+  class FakePool {
+    constructor() {
+      poolCreated = true;
+    }
+
+    async query() {
+      return { rows: [] };
+    }
+
+    async end() {}
+  }
+
+  await assert.rejects(
+    startServer({
+      env: {
+        NODE_ENV: "production",
+        SESSION_SECRET: "test-secret",
+        DATABASE_URL: APPROVED_DATABASE_URL
+      },
+      PoolClass: FakePool,
+      listen() {
+        return { fakeServer: true };
+      }
+    }),
+    /APP_URL/
+  );
+
+  assert.equal(poolCreated, false);
+});
+
+test("startServer rejects an unapproved production APP_URL before creating a pool", async () => {
+  let poolCreated = false;
+
+  class FakePool {
+    constructor() {
+      poolCreated = true;
+    }
+
+    async query() {
+      return { rows: [] };
+    }
+
+    async end() {}
+  }
+
+  await assert.rejects(
+    startServer({
+      env: {
+        NODE_ENV: "production",
+        SESSION_SECRET: "test-secret",
+        DATABASE_URL: APPROVED_DATABASE_URL,
+        APP_URL: "https://attacker.example"
+      },
+      PoolClass: FakePool,
+      listen() {
+        return { fakeServer: true };
+      }
+    }),
+    /APP_URL/
+  );
+
+  assert.equal(poolCreated, false);
+});
+
+test("startServer accepts the approved production APP_URL", async () => {
+  const events = [];
+  const pool = makePool(async () => {
+    events.push("database");
+    return { rows: [] };
+  });
+
+  class FakePool {
+    constructor(config) {
+      assert.deepEqual(config, {
+        connectionString: APPROVED_DATABASE_URL,
+        enableChannelBinding: true
+      });
+      return pool;
+    }
+  }
+
+  const result = await startServer({
+    env: {
+      NODE_ENV: "production",
+      SESSION_SECRET: "test-secret",
+      DATABASE_URL: APPROVED_DATABASE_URL,
+      APP_URL: "https://world-business.onrender.com"
+    },
+    PoolClass: FakePool,
+    logger: { log() {} },
+    sessionStoreFactory: () => new session.MemoryStore(),
+    listen(app, port, host) {
+      events.push("listen");
+      return { fakeServer: true };
+    }
+  });
+
+  assert.deepEqual(events, ["database", "listen"]);
+  assert.ok(result.app);
+  assert.equal(result.pool, pool);
+  assert.deepEqual(result.server, { fakeServer: true });
+});
 
 test("startServer rejects a missing session secret before creating a pool", async () => {
   let poolCreated = false;
