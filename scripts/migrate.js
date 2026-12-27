@@ -16,17 +16,20 @@ const { validateMigrationIntegrity } = require("./migration-integrity");
 
 const MIGRATIONS_DIR = path.join(__dirname, "..", "migrations");
 
-function readApprovedMigrationFiles() {
+function readApprovedMigrationFiles(
+  fileSystem = fs,
+  migrationsDir = MIGRATIONS_DIR
+) {
   const files = new Map();
 
   for (const version of APPROVED_MIGRATIONS) {
-    const filePath = path.join(MIGRATIONS_DIR, `${version}.sql`);
+    const filePath = path.join(migrationsDir, `${version}.sql`);
 
-    if (!fs.existsSync(filePath)) {
+    if (!fileSystem.existsSync(filePath)) {
       throw new Error(`Approved migration file is missing: ${version}`);
     }
 
-    const sql = fs.readFileSync(filePath, "utf8");
+    const sql = fileSystem.readFileSync(filePath, "utf8");
 
     if (!sql.trim()) {
       throw new Error(`Approved migration file is empty: ${version}`);
@@ -59,8 +62,20 @@ async function readMigrationHistory(connection) {
   return appliedVersions;
 }
 
-async function main() {
-  const args = process.argv.slice(2);
+async function main(options = {}) {
+  const args = options.args ?? process.argv.slice(2);
+  const env = options.env ?? process.env;
+  const PoolClass = options.PoolClass ?? Pool;
+  const fileSystem = options.fileSystem ?? fs;
+  const migrationsDir = options.migrationsDir ?? MIGRATIONS_DIR;
+  const logger = options.logger ?? console;
+
+  const bootstrapHistory =
+    options.bootstrapHistory ?? bootstrapMigrationHistory;
+  const validateIntegrity =
+    options.validateIntegrity ?? validateMigrationIntegrity;
+  const getPending =
+    options.getPending ?? getPendingMigrations;
 
   if (!args.includes("--apply")) {
     throw new Error(
@@ -70,6 +85,7 @@ async function main() {
 
   const targetIndex = args.indexOf("--target");
   const confirmIndex = args.indexOf("--confirm-target");
+
   const targetName =
     targetIndex >= 0 ? args[targetIndex + 1] : undefined;
   const confirmedName =
@@ -82,7 +98,7 @@ async function main() {
   }
 
   const targetCheck = validateMigrationTarget({
-    databaseUrl: process.env.DATABASE_URL,
+    databaseUrl: env.DATABASE_URL,
     targetName,
     confirmTarget: confirmedName === targetName
   });
@@ -94,10 +110,13 @@ async function main() {
   }
 
   // Preflight approved SQL files before creating a connection pool.
-  const migrationFiles = readApprovedMigrationFiles();
+  const migrationFiles = readApprovedMigrationFiles(
+    fileSystem,
+    migrationsDir
+  );
 
-  const pool = new Pool({
-    connectionString: process.env.DATABASE_URL,
+  const pool = new PoolClass({
+    connectionString: env.DATABASE_URL,
     enableChannelBinding: true
   });
 
@@ -115,42 +134,47 @@ async function main() {
         );
       }
 
-      const bootstrapResult = await bootstrapMigrationHistory(connection);
+      const bootstrapResult = await bootstrapHistory(connection);
 
       if (bootstrapResult.created) {
-        console.log(
+        logger.log(
           "Migration history table prepared after baseline verification."
         );
       }
 
       let appliedVersions = await readMigrationHistory(connection);
-      await validateMigrationIntegrity(connection, appliedVersions);
 
-      let pendingMigrations = getPendingMigrations(appliedVersions);
+      await validateIntegrity(connection, appliedVersions);
+
+      let pendingMigrations = getPending(appliedVersions);
 
       if (pendingMigrations.length === 0) {
-        console.log("All approved migrations are already applied.");
+        logger.log("All approved migrations are already applied.");
         return;
       }
 
       for (const version of pendingMigrations) {
         if (!migrationFiles.has(version)) {
-          throw new Error(`Approved migration SQL is unavailable: ${version}`);
+          throw new Error(
+            `Approved migration SQL is unavailable: ${version}`
+          );
         }
 
-        console.log(`Applying migration: ${version}`);
+        logger.log(`Applying migration: ${version}`);
 
         // Each approved SQL file controls its own transaction.
         await connection.query(migrationFiles.get(version));
 
         appliedVersions = await readMigrationHistory(connection);
-        await validateMigrationIntegrity(connection, appliedVersions);
-        console.log(`Migration applied successfully: ${version}`);
 
-        pendingMigrations = getPendingMigrations(appliedVersions);
+        await validateIntegrity(connection, appliedVersions);
+
+        logger.log(`Migration applied successfully: ${version}`);
+
+        pendingMigrations = getPending(appliedVersions);
       }
 
-      console.log("All approved migrations are applied.");
+      logger.log("All approved migrations are applied.");
     } finally {
       connection.release();
     }
@@ -166,4 +190,8 @@ if (require.main === module) {
   });
 }
 
-module.exports = { readMigrationHistory };
+module.exports = {
+  main,
+  readApprovedMigrationFiles,
+  readMigrationHistory
+};
