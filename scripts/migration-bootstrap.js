@@ -58,7 +58,7 @@ function validateColumns(rows, expected, tableName) {
 
 async function hasPrimaryKey(connection, tableName, expectedColumn) {
   const result = await connection.query(
-    `SELECT array_agg(att.attname ORDER BY key_column.ordinality) AS columns
+    `SELECT array_agg(att.attname::text ORDER BY key_column.ordinality) AS columns
      FROM pg_constraint con
      JOIN pg_class tbl ON tbl.oid = con.conrelid
      JOIN pg_namespace ns ON ns.oid = tbl.relnamespace

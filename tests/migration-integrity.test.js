@@ -263,26 +263,26 @@ const expectedConstraints = [
     },
     {
       table_name: "spotlight_ads",
-      constraint_name: "spotlight_ads_check",
+      constraint_name: "spotlight_ads_offer_price_check",
       column: "offer_price",
       definition: "CHECK (offer_price IS NULL OR offer_price >= 0)"
     },
     {
       table_name: "spotlight_ads",
-      constraint_name: "spotlight_ads_check1",
+      constraint_name: "spotlight_ads_original_price_check",
       column: "original_price",
       definition: "CHECK (original_price IS NULL OR original_price >= 0)"
     },
     {
       table_name: "spotlight_ads",
-      constraint_name: "spotlight_ads_check2",
-      column: "offer_price",
+      constraint_name: "spotlight_ads_check",
+      columns: ["offer_price", "original_price"],
       definition: "CHECK (offer_price IS NULL OR original_price IS NULL OR offer_price <= original_price)"
     },
     {
       table_name: "spotlight_ads",
-      constraint_name: "spotlight_ads_check3",
-      column: "ends_at",
+      constraint_name: "spotlight_ads_check1",
+      columns: ["ends_at", "starts_at"],
       definition: "CHECK (ends_at IS NULL OR starts_at IS NULL OR ends_at > starts_at)"
     },
     {
@@ -297,11 +297,11 @@ const expectedConstraints = [
       column: "event_type",
       definition: "CHECK (event_type IN ('view', 'offer_click', 'contact_click'))"
     }
-  ].map(({ table_name, constraint_name, column, definition }) => ({
+  ].map(({ table_name, constraint_name, column, columns, definition }) => ({
     table_name,
     constraint_name,
     constraint_type: "c",
-    columns: [column],
+    columns: columns || [column],
     definition
   }))
 ];
@@ -391,7 +391,7 @@ const migration003Constraints = [
   ...[
     ["admin_login_rate_limits_identifier_type_check", ["identifier_type"], "CHECK (identifier_type IN ('ip', 'email'))"],
     ["admin_login_rate_limits_identifier_hash_check", ["identifier_hash"], "CHECK (identifier_hash ~ '^[0-9a-f]{64}$')"],
-    ["admin_login_rate_limits_attempt_count_check", ["attempt_count"], "CHECK (attempt_count BETWEEN 1 AND 10)"],
+    ["admin_login_rate_limits_attempt_count_check", ["attempt_count"], "CHECK (attempt_count >= 1 AND attempt_count <= 10)"],
     ["admin_login_rate_limits_expiry_check", ["expires_at", "window_started_at"], "CHECK (expires_at > window_started_at)"]
   ].map(([constraint_name, columns, definition]) => ({
     table_name: "admin_login_rate_limits",
@@ -543,7 +543,27 @@ function makeConnection(options = {}) {
       }
 
       if (normalized.includes("FROM pg_constraint")) {
-        return { rows: constraints };
+        const columnsAreText = normalized.includes(
+          "array_agg(att.attname::text"
+        );
+        const referencedColumnsAreText = normalized.includes(
+          "array_agg(ref_att.attname::text"
+        );
+
+        return {
+          rows: constraints.map((row) => ({
+            ...row,
+            columns:
+              !columnsAreText && Array.isArray(row.columns)
+                ? `{${row.columns.join(",")}}`
+                : row.columns,
+            referenced_columns:
+              !referencedColumnsAreText &&
+              Array.isArray(row.referenced_columns)
+                ? `{${row.referenced_columns.join(",")}}`
+                : row.referenced_columns
+          }))
+        };
       }
 
       if (/\bFROM pg_index\s/i.test(normalized)) {
@@ -904,24 +924,82 @@ test("rejects recorded migration 001 when business membership unique constraint 
   );
 });
 
-test("rejects recorded migration 001 when spotlight offer price check is missing", async () => {
+for (const constraintName of [
+  "spotlight_ads_offer_price_check",
+  "spotlight_ads_original_price_check",
+  "spotlight_ads_check",
+  "spotlight_ads_check1"
+]) {
+  test(`rejects recorded migration 001 when spotlight CHECK constraint ${constraintName} is missing`, async () => {
+    const connection = makeConnection({
+      constraints: expectedConstraints.filter(
+        (constraint) => constraint.constraint_name !== constraintName
+      )
+    });
+
+    await assert.rejects(
+      validateMigrationIntegrity(connection, applied001),
+      /spotlight_ads.*check|check.*spotlight_ads/i
+    );
+  });
+}
+
+test("accepts spotlight CHECK constraints with different generated names", async () => {
+  const renamedConstraints = {
+    spotlight_ads_offer_price_check: "custom_offer_price_rule",
+    spotlight_ads_original_price_check: "custom_original_price_rule",
+    spotlight_ads_check: "custom_price_comparison_rule",
+    spotlight_ads_check1: "custom_date_range_rule"
+  };
+
   const connection = makeConnection({
-    constraints: expectedConstraints.filter(
-      (constraint) =>
-        constraint.constraint_name !== "spotlight_ads_check"
+    constraints: expectedConstraints.map((constraint) => ({
+      ...constraint,
+      constraint_name:
+        renamedConstraints[constraint.constraint_name] ||
+        constraint.constraint_name
+    }))
+  });
+
+  await assert.doesNotReject(
+    validateMigrationIntegrity(connection, applied001)
+  );
+});
+
+test("rejects spotlight price comparison CHECK with incorrect columns", async () => {
+  const connection = makeConnection({
+    constraints: expectedConstraints.map((constraint) =>
+      constraint.constraint_name === "spotlight_ads_check"
+        ? { ...constraint, columns: ["offer_price"] }
+        : constraint
     )
   });
 
   await assert.rejects(
     validateMigrationIntegrity(connection, applied001),
-    /spotlight_ads.*offer_price|offer_price.*spotlight_ads|check/i
+    /spotlight_ads.*check|check.*spotlight_ads/i
+  );
+});
+
+test("rejects spotlight date CHECK with incorrect columns", async () => {
+  const connection = makeConnection({
+    constraints: expectedConstraints.map((constraint) =>
+      constraint.constraint_name === "spotlight_ads_check1"
+        ? { ...constraint, columns: ["ends_at"] }
+        : constraint
+    )
+  });
+
+  await assert.rejects(
+    validateMigrationIntegrity(connection, applied001),
+    /spotlight_ads.*check|check.*spotlight_ads/i
   );
 });
 
 test("rejects recorded migration 001 when spotlight date check has an incorrect definition", async () => {
   const connection = makeConnection({
     constraints: expectedConstraints.map((constraint) =>
-      constraint.constraint_name === "spotlight_ads_check3"
+      constraint.constraint_name === "spotlight_ads_check1"
         ? {
             ...constraint,
             definition: "CHECK (ends_at >= starts_at)"
@@ -933,6 +1011,62 @@ test("rejects recorded migration 001 when spotlight date check has an incorrect 
   await assert.rejects(
     validateMigrationIntegrity(connection, applied001),
     /spotlight_ads.*ends_at|ends_at.*spotlight_ads|check/i
+  );
+});
+
+test("accepts PostgreSQL ANY ARRAY reconstruction of users role CHECK", async () => {
+  const connection = makeConnection({
+    constraints: expectedConstraints.map((constraint) =>
+      constraint.constraint_name === "users_role_check"
+        ? {
+            ...constraint,
+            definition:
+              "CHECK (role = ANY (ARRAY['business_owner'::text, 'admin'::text]))"
+          }
+        : constraint
+    )
+  });
+
+  await assert.doesNotReject(
+    validateMigrationIntegrity(connection, applied001)
+  );
+});
+
+test("rejects recorded migration 001 when a CHECK string literal changes case", async () => {
+  const connection = makeConnection({
+    constraints: expectedConstraints.map((constraint) =>
+      constraint.constraint_name === "users_role_check"
+        ? {
+            ...constraint,
+            definition: "CHECK (role IN ('BUSINESS_OWNER', 'admin'))"
+          }
+        : constraint
+    )
+  });
+
+  await assert.rejects(
+    validateMigrationIntegrity(connection, applied001),
+    /users.*check|check.*users/i
+  );
+});
+
+test("rejects users role CHECK when PostgreSQL reports a case-sensitive quoted column", async () => {
+  const connection = makeConnection({
+    constraints: expectedConstraints.map((constraint) =>
+      constraint.constraint_name === "users_role_check"
+        ? {
+            ...constraint,
+            columns: ["Role"],
+            definition:
+              `CHECK ("Role" IN ('business_owner', 'admin'))`
+          }
+        : constraint
+    )
+  });
+
+  await assert.rejects(
+    validateMigrationIntegrity(connection, applied001),
+    /users.*check|check.*users/i
   );
 });
 
@@ -968,13 +1102,53 @@ test("rejects recorded migration 001 when spotlight publication index has incorr
   );
 });
 
+test("rejects recorded migration 001 when an index uses a case-sensitive quoted column", async () => {
+  const connection = makeConnection({
+    indexes: expectedIndexes.map((index) =>
+      index.index_name === "idx_business_claims_user_status"
+        ? {
+            ...index,
+            index_definition:
+              'CREATE INDEX idx_business_claims_user_status ON public.business_claims ("USER_ID", status)'
+          }
+        : index
+    )
+  });
+
+  await assert.rejects(
+    validateMigrationIntegrity(connection, applied001),
+    /index/i
+  );
+});
+
+test("rejects recorded migration 001 when an ordinary column index is replaced by an expression index", async () => {
+  const connection = makeConnection({
+    indexes: expectedIndexes.map((index) =>
+      index.index_name === "idx_business_claims_user_status"
+        ? {
+            ...index,
+            index_definition:
+              "CREATE INDEX idx_business_claims_user_status ON public.business_claims (lower(user_id), status)"
+          }
+        : index
+    )
+  });
+
+  await assert.rejects(
+    validateMigrationIntegrity(connection, applied001),
+    /index/i
+  );
+});
+
 const remainingCheckConstraints = [
   "users_role_check",
   "business_claims_status_check",
   "business_memberships_membership_role_check",
   "spotlight_ads_status_check",
+  "spotlight_ads_offer_price_check",
+  "spotlight_ads_original_price_check",
+  "spotlight_ads_check",
   "spotlight_ads_check1",
-  "spotlight_ads_check2",
   "spotlight_ad_images_display_order_check",
   "spotlight_ad_events_event_type_check"
 ];
@@ -1258,7 +1432,7 @@ test("accepts PostgreSQL ANY ARRAY rendering for the nested review-metadata CHEC
           ? {
               ...constraint,
               definition:
-                "CHECK ((listing_status = 'pending_review' AND reviewed_by IS NULL AND reviewed_at IS NULL) OR (listing_status = ANY (ARRAY['approved'::text, 'rejected'::text]) AND reviewed_by IS NOT NULL AND reviewed_at IS NOT NULL))"
+                "CHECK ((((listing_status = 'pending_review'::text) AND (reviewed_by IS NULL) AND (reviewed_at IS NULL)) OR ((listing_status = ANY (ARRAY['approved'::text, 'rejected'::text])) AND (reviewed_by IS NOT NULL) AND (reviewed_at IS NOT NULL))))"
             }
           : constraint
       )
@@ -1575,6 +1749,16 @@ const migration003RejectionCases = [
     options: {
       constraints: migration003BaseConstraints.filter(
         (row) => row.constraint_name !== "admin_login_rate_limits_attempt_count_check"
+      )
+    }
+  },
+  {
+    name: "altered attempt-count CHECK definition",
+    options: {
+      constraints: migration003BaseConstraints.map((row) =>
+        row.constraint_name === "admin_login_rate_limits_attempt_count_check"
+          ? { ...row, definition: "CHECK (attempt_count >= 0 AND attempt_count <= 10)" }
+          : row
       )
     }
   },

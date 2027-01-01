@@ -92,14 +92,13 @@ const CHECKS_001 = [
   ["business_claims", "business_claims_status_check", "status", "CHECK (status IN ('pending', 'approved', 'rejected'))"],
   ["business_memberships", "business_memberships_membership_role_check", "membership_role", "CHECK (membership_role IN ('owner', 'manager'))"],
   ["spotlight_ads", "spotlight_ads_status_check", "status", "CHECK (status IN ('pending_review', 'changes_requested', 'rejected', 'approved', 'scheduled', 'active', 'expired', 'removed'))"],
-  ["spotlight_ads", "spotlight_ads_check", "offer_price", "CHECK (offer_price IS NULL OR offer_price >= 0)"],
-  ["spotlight_ads", "spotlight_ads_check1", "original_price", "CHECK (original_price IS NULL OR original_price >= 0)"],
-  ["spotlight_ads", "spotlight_ads_check2", "offer_price", "CHECK (offer_price IS NULL OR original_price IS NULL OR offer_price <= original_price)"],
-  ["spotlight_ads", "spotlight_ads_check3", "ends_at", "CHECK (ends_at IS NULL OR starts_at IS NULL OR ends_at > starts_at)"],
+  ["spotlight_ads", null, "offer_price", "CHECK (offer_price IS NULL OR offer_price >= 0)"],
+  ["spotlight_ads", null, "original_price", "CHECK (original_price IS NULL OR original_price >= 0)"],
+  ["spotlight_ads", null, ["offer_price", "original_price"], "CHECK (offer_price IS NULL OR original_price IS NULL OR offer_price <= original_price)"],
+  ["spotlight_ads", null, ["ends_at", "starts_at"], "CHECK (ends_at IS NULL OR starts_at IS NULL OR ends_at > starts_at)"],
   ["spotlight_ad_images", "spotlight_ad_images_display_order_check", "display_order", "CHECK (display_order >= 0)"],
   ["spotlight_ad_events", "spotlight_ad_events_event_type_check", "event_type", "CHECK (event_type IN ('view', 'offer_click', 'contact_click'))"]
 ];
-
 const FOREIGN_KEYS_001 = [
   ["business_claims", "business_claims_business_id_fkey", "business_id", "businesses", "a"],
   ["business_claims", "business_claims_user_id_fkey", "user_id", "users", "a"],
@@ -167,7 +166,7 @@ const TABLES_003 = Object.freeze({
 const CHECKS_003 = [
   ["admin_login_rate_limits", "admin_login_rate_limits_identifier_type_check", "identifier_type", "CHECK (identifier_type IN ('ip', 'email'))"],
   ["admin_login_rate_limits", "admin_login_rate_limits_identifier_hash_check", "identifier_hash", "CHECK (identifier_hash ~ '^[0-9a-f]{64}$')"],
-  ["admin_login_rate_limits", "admin_login_rate_limits_attempt_count_check", "attempt_count", "CHECK (attempt_count BETWEEN 1 AND 10)"],
+  ["admin_login_rate_limits", "admin_login_rate_limits_attempt_count_check", "attempt_count", "CHECK (attempt_count >= 1 AND attempt_count <= 10)"],
   ["admin_login_rate_limits", "admin_login_rate_limits_expiry_check", ["expires_at", "window_started_at"], "CHECK (expires_at > window_started_at)"]
 ];
 
@@ -181,17 +180,48 @@ function fail(message) {
   throw new Error(`Migration integrity check failed: ${message}`);
 }
 
-function hasRedundantOuterParentheses(expression) {
-  if (
-    expression.length < 2 ||
-    expression[0] !== "(" ||
-    expression[expression.length - 1] !== ")"
-  ) {
-    return false;
+function stripOuterParentheses(expression) {
+  let value = expression.trim();
+
+  while (value.startsWith("(") && value.endsWith(")")) {
+    let depth = 0;
+    let inString = false
+    let wrapped = true;
+
+    for (let i = 0; i < value.length; i += 1) {
+      const character = value[i];
+
+      if (character === "'") {
+        if (inString && value[i + 1] === "'") {
+          i += 1;
+          continue;
+        }
+        inString = !inString;
+        continue;
+      }
+
+      if (inString) continue;
+      if (character === "(") depth += 1;
+      if (character === ")") depth -= 1;
+
+      if (depth === 0 && i < value.length - 1) {
+        wrapped = false;
+        break;
+      }
+    }
+
+    if (!wrapped || depth !== 0 || inString) break;
+    value = value.slice(1, -1).trim();
   }
 
+  return value;
+}
+
+function splitTopLevelBoolean(expression, operator) {
+  const parts = [];
   let depth = 0;
   let inString = false;
+  let start = 0;
 
   for (let i = 0; i < expression.length; i += 1) {
     const character = expression[i];
@@ -206,31 +236,164 @@ function hasRedundantOuterParentheses(expression) {
     }
 
     if (inString) continue;
+    if (character === "(") {
+      depth += 1;
+      continue;
+    }
+    if (character === ")") {
+      depth -= 1;
+      continue;
+    }
 
-    if (character === "(") depth += 1;
-    if (character === ")") depth -= 1;
+    if (depth !== 0) continue;
 
-    if (depth < 0) return false;
-    if (depth === 0 && i < expression.length - 1) return false;
+    const candidate = expression.slice(i, i + operator.length);
+    const before = expression[i - 1] || " ";
+    const after = expression[i + operator.length] || " ";
+
+    if (
+      candidate === operator &&
+      !/[a-z0-9_$]/i.test(before) &&
+      !/[a-z0-9_$]/i.test(after)
+    ) {
+      parts.push(expression.slice(start, i));
+      i += operator.length - 1;
+      start = i + 1;
+    }
   }
 
-  return depth === 0 && !inString;
+  if (parts.length === 0) return [expression];
+  parts.push(expression.slice(start));
+  return parts;
+}
+
+function compactSqlExpression(expression) {
+  let result = "";
+  let inString = false;
+
+  for (let i = 0; i < expression.length; i += 1) {
+    const character = expression[i];
+
+    if (character === "'") {
+      result += character;
+
+      if (inString && expression[i + 1] === "'") {
+        result += expression[i + 1];
+        i += 1;
+        continue;
+      }
+
+      inString = !inString;
+      continue;
+    }
+
+    if (inString || !/\s/.test(character)) {
+      result += character;
+    }
+  }
+
+  return result.replace(/"/g, "").replace(/`/g, "");
+}
+
+function normalizeBooleanExpression(expression) {
+  const value = stripOuterParentheses(expression);
+
+  const orParts = splitTopLevelBoolean(value, "or");
+  if (orParts.length > 1) {
+    return `or(${orParts.map(normalizeBooleanExpression).join(",")})`;
+  }
+
+  const andParts = splitTopLevelBoolean(value, "and");
+  if (andParts.length > 1) {
+    return `and(${andParts.map(normalizeBooleanExpression).join(",")})`;
+  }
+
+  return compactSqlExpression(value);
+}
+
+function protectSqlStringLiterals(expression) {
+  const literals = [];
+  let protectedExpression = "";
+  let inString = false;
+  let escapeString = false;
+  let currentLiteral = "";
+
+  for (let i = 0; i < expression.length; i += 1) {
+    const character = expression[i];
+
+    if (!inString) {
+      if (character === "'") {
+        escapeString = /(?:^|[^A-Za-z0-9_$])[eE]$/.test(
+          expression.slice(0, i)
+        );
+
+        if (escapeString) {
+          protectedExpression = protectedExpression.slice(0, -1);
+          currentLiteral = `${expression[i - 1]}${character}`;
+        } else {
+          currentLiteral = character;
+        }
+
+        inString = true;
+      } else {
+        protectedExpression += character;
+      }
+      continue;
+    }
+
+    currentLiteral += character;
+
+    if (
+      escapeString &&
+      character === "\\" &&
+      i + 1 < expression.length
+    ) {
+      currentLiteral += expression[i + 1];
+      i += 1;
+      continue;
+    }
+
+    if (character === "'" && expression[i + 1] === "'") {
+      currentLiteral += expression[i + 1];
+      i += 1;
+      continue;
+    }
+
+    if (character === "'") {
+      const placeholder = `__sql_literal_${literals.length}__`;
+      literals.push([placeholder, currentLiteral]);
+      protectedExpression += placeholder;
+      currentLiteral = "";
+      inString = false;
+      escapeString = false;
+    }
+  }
+
+  if (inString) {
+    throw new Error("Invalid unterminated SQL string literal in CHECK definition.");
+  }
+
+  return { protectedExpression, literals };
 }
 
 function normalizeCheckDefinition(value) {
-  let expression = String(value || "")
+  const { protectedExpression, literals } =
+    protectSqlStringLiterals(String(value || ""));
+
+  const expression = protectedExpression
     .toLowerCase()
     .replace(/^check\s*/i, "")
-    .replace(/::(?:text|character varying)\b/g, "")
-    .replace(/=\s*any\s*\(\s*array\s*\[/g, " in (")
-    .replace(/\]\s*\)/g, ")")
-    .replace(/["`\s]/g, "");
+    .replace(/\((-?\d+(?:\.\d+)?)\)::(?:numeric|decimal|integer|bigint|smallint)\b/g, "$1")
+    .replace(/::(?:text|character varying|numeric|decimal|integer|bigint|smallint)\b/g, "")
+    .replace(/=\s*any\s*\(\s*array\s*\[([\s\S]*?)\]\s*\)/g, " in ($1)");
 
-  while (hasRedundantOuterParentheses(expression)) {
-    expression = expression.slice(1, -1);
+  let normalized = normalizeBooleanExpression(expression);
+
+  for (const [placeholder, literal] of literals) {
+    normalized = normalized.replace(placeholder, literal);
   }
 
-  return expression;
+  return normalized;
 }
 
 function normalizeColumns(columns) {
@@ -241,13 +404,108 @@ function sameArray(actual, expected) {
   return JSON.stringify(normalizeColumns(actual)) === JSON.stringify(expected);
 }
 
-function normalizeIndexColumns(definition) {
-  const match = String(definition || "").match(/\(([^()]*(?:\([^()]*\)[^()]*)*)\)\s*$/);
-  if (!match) return null;
+function parseIndexColumnList(columnList) {
+  const terms = [];
+  let current = "";
+  let inQuotedIdentifier = false;
 
-  return match[1]
-    .split(",")
-    .map((column) => column.trim().replace(/"/g, "").replace(/\s+/g, " ").toLowerCase());
+  for (let i = 0; i < columnList.length; i += 1) {
+    const character = columnList[i];
+
+    if (character === '"') {
+      current += character;
+
+      if (inQuotedIdentifier && columnList[i + 1] === '"') {
+        current += columnList[i + 1];
+        i += 1;
+      } else {
+        inQuotedIdentifier = !inQuotedIdentifier;
+      }
+
+      continue;
+    }
+
+    if (character === "," && !inQuotedIdentifier) {
+      terms.push(current.trim());
+      current = "";
+    } else {
+      current += character;
+    }
+  }
+
+  if (inQuotedIdentifier) return null;
+  terms.push(current.trim());
+
+  const parsed = [];
+
+  for (const term of terms) {
+    const match = term.match(
+      /^(?:"((?:[^"]|"")+)"|([a-z_][a-z0-9_$]*))(?:\s+(ASC|DESC))?$/i
+    );
+
+    if (!match) return null;
+
+    parsed.push({
+      column: match[1] !== undefined
+        ? match[1].replace(/""/g, '"')
+        : match[2].toLowerCase(),
+      direction: (match[3] || "ASC").toUpperCase()
+    });
+  }
+
+  return parsed;
+}
+
+function normalizeIndexColumns(definition) {
+  const sql = String(definition || "");
+  let opening = -1;
+  let closing = -1;
+  let depth = 0;
+  let inQuotedIdentifier = false;
+
+  for (let i = 0; i < sql.length; i += 1) {
+    const character = sql[i];
+
+    if (character === '"') {
+      if (inQuotedIdentifier && sql[i + 1] === '"') {
+        i += 1;
+      } else {
+        inQuotedIdentifier = !inQuotedIdentifier;
+      }
+
+      continue;
+    }
+
+    if (inQuotedIdentifier) continue;
+
+    if (character === "(") {
+      if (depth === 0) opening = i;
+      depth += 1;
+    } else if (character === ")" && depth > 0) {
+      depth -= 1;
+
+      if (depth === 0) {
+        closing = i;
+        break;
+      }
+    }
+  }
+
+  if (
+    inQuotedIdentifier ||
+    opening < 0 ||
+    closing < 0 ||
+    sql.slice(closing + 1).trim() !== ""
+  ) {
+    return null;
+  }
+
+  const prefix = sql.slice(0, opening);
+  const method = prefix.match(/\bUSING\s+([a-z_][a-z0-9_$]*)\s*$/i);
+
+  if (method && method[1].toLowerCase() !== "btree") return null;
+
+  return parseIndexColumnList(sql.slice(opening + 1, closing));
 }
 
 function validateIndex(indexRows, [name, table, expectedColumns]) {
@@ -258,9 +516,9 @@ function validateIndex(indexRows, [name, table, expectedColumns]) {
   }
 
   const actualColumns = normalizeIndexColumns(index.index_definition);
-  const expected = expectedColumns.split(",").map((column) => column.trim().toLowerCase());
+  const expected = parseIndexColumnList(expectedColumns);
 
-  if (!actualColumns || !sameArray(actualColumns, expected)) {
+  if (!actualColumns || !expected || !sameArray(actualColumns, expected)) {
     fail(`${table} index ${name} has incorrect columns or ordering.`);
   }
 }
@@ -348,26 +606,24 @@ function validateForeignKeys(constraints, definitions) {
 function validateCheckConstraints(constraints, definitions) {
   for (const [table, name, columns, expectedDefinition] of definitions) {
     const requiredColumns = Array.isArray(columns) ? columns : [columns];
+    const expectedExpression = normalizeCheckDefinition(expectedDefinition);
+
     const constraint = constraints.find(
       (row) =>
         row.table_name === table &&
-        row.constraint_name === name &&
-        row.constraint_type === "c"
+        row.constraint_type === "c" &&
+        (name === null || row.constraint_name === name) &&
+        requiredColumns.every((column) =>
+          normalizeColumns(row.columns).includes(column)
+        ) &&
+        normalizeCheckDefinition(row.definition) === expectedExpression
     );
 
-    if (
-      !constraint ||
-      !requiredColumns.every((column) =>
-        normalizeColumns(constraint.columns).includes(column)
-      ) ||
-      normalizeCheckDefinition(constraint.definition) !==
-        normalizeCheckDefinition(expectedDefinition)
-    ) {
-      fail(`${table}.${requiredColumns.join(",")} CHECK constraint ${name} is missing or incorrect.`);
+    if (!constraint) {
+      fail(`${table}.${requiredColumns.join(",")} CHECK constraint ${name || "with the expected definition"} is missing or incorrect.`);
     }
   }
 }
-
 async function getColumns(connection, table) {
   const result = await connection.query(
     `SELECT column_name, data_type, is_nullable, column_default
@@ -397,13 +653,13 @@ async function validateMigration001(connection, tableNames) {
             con.conname AS constraint_name,
             con.contype AS constraint_type,
             COALESCE(
-              array_agg(att.attname ORDER BY key_column.ordinality)
+              array_agg(att.attname::text ORDER BY key_column.ordinality)
                 FILTER (WHERE key_column.attnum IS NOT NULL),
               ARRAY[]::text[]
             ) AS columns,
             ref_tbl.relname AS referenced_table,
             COALESCE(
-              array_agg(ref_att.attname ORDER BY key_column.ordinality)
+              array_agg(ref_att.attname::text ORDER BY key_column.ordinality)
                 FILTER (WHERE ref_att.attname IS NOT NULL),
               ARRAY[]::text[]
             ) AS referenced_columns,
@@ -459,13 +715,13 @@ async function validateMigration002(connection, tableNames) {
             con.conname AS constraint_name,
             con.contype AS constraint_type,
             COALESCE(
-              array_agg(att.attname ORDER BY key_column.ordinality)
+              array_agg(att.attname::text ORDER BY key_column.ordinality)
                 FILTER (WHERE key_column.attnum IS NOT NULL),
               ARRAY[]::text[]
             ) AS columns,
             ref_tbl.relname AS referenced_table,
             COALESCE(
-              array_agg(ref_att.attname ORDER BY key_column.ordinality)
+              array_agg(ref_att.attname::text ORDER BY key_column.ordinality)
                 FILTER (WHERE ref_att.attname IS NOT NULL),
               ARRAY[]::text[]
             ) AS referenced_columns,
@@ -566,13 +822,13 @@ async function validateMigration003(connection, tableNames) {
             con.conname AS constraint_name,
             con.contype AS constraint_type,
             COALESCE(
-              array_agg(att.attname ORDER BY key_column.ordinality)
+              array_agg(att.attname::text ORDER BY key_column.ordinality)
                 FILTER (WHERE key_column.attnum IS NOT NULL),
               ARRAY[]::text[]
             ) AS columns,
             ref_tbl.relname AS referenced_table,
             COALESCE(
-              array_agg(ref_att.attname ORDER BY key_column.ordinality)
+              array_agg(ref_att.attname::text ORDER BY key_column.ordinality)
                 FILTER (WHERE ref_att.attname IS NOT NULL),
               ARRAY[]::text[]
             ) AS referenced_columns,
