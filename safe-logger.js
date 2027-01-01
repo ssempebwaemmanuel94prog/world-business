@@ -17,6 +17,10 @@ const SAFE_EVENTS = Object.freeze({
     level: "error",
     message: "Administrator login limiter rollback failed.",
   }),
+  adminLoginLimiterReleaseFailed: Object.freeze({
+    level: "error",
+    message: "Administrator login limiter client release failed.",
+  }),
   adminAuthorizationFailed: Object.freeze({
     level: "error",
     message: "Administrator authorization failed.",

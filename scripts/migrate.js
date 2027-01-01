@@ -116,8 +116,9 @@ async function main(options = {}) {
   );
 
   const pool = new PoolClass({
-    connectionString: env.DATABASE_URL,
-    enableChannelBinding: true
+    connectionString: targetCheck.databaseUrl,
+    enableChannelBinding: true,
+    connectionTimeoutMillis: 10000
   });
 
   try {

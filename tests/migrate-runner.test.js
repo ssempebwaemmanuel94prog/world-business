@@ -171,7 +171,7 @@ const { main } = require("../scripts/migrate");
 
 const approvedTarget = "worldlink-migration-test";
 const approvedDatabaseUrl =
-  "postgresql://fake_user:fake_password@ep-raspy-poetry-b5we6viw-pooler.c-7.us-east-2.aws.neon.tech/neondb?sslmode=verify-full";
+  "postgresql://fake_user:fake_password@ep-twilight-thunder-b828q78q-pooler.c-14.us-east-1.aws.neon.tech/neondb?sslmode=verify-full";
 
 test("rejects mismatched target confirmation before creating a pool", async () => {
   let poolConstructed = false;
@@ -198,6 +198,44 @@ test("rejects mismatched target confirmation before creating a pool", async () =
   );
 
   assert.equal(poolConstructed, false);
+});
+
+test("rejects invalid database URLs before creating a pool", async () => {
+  const invalidDatabaseUrls = [
+    approvedDatabaseUrl.replace(
+      "ep-twilight-thunder-b828q78q-pooler.c-14.us-east-1.aws.neon.tech",
+      "unapproved.example"
+    ),
+    approvedDatabaseUrl.replace(
+      "sslmode=verify-full",
+      "sslmode=verify-full&ssl=false"
+    )
+  ];
+
+  for (const databaseUrl of invalidDatabaseUrls) {
+    let poolConstructed = false;
+
+    class FakePool {
+      constructor() {
+        poolConstructed = true;
+      }
+    }
+
+    await assert.rejects(
+      main({
+        args: [
+          "--apply",
+          "--target", approvedTarget,
+          "--confirm-target", approvedTarget
+        ],
+        env: { DATABASE_URL: databaseUrl },
+        PoolClass: FakePool
+      }),
+      /Migration target rejected:/
+    );
+
+    assert.equal(poolConstructed, false);
+  }
 });
 
 test("preflights migration files before creating a pool", async () => {
@@ -539,6 +577,7 @@ test("applies pending migrations in order and verifies updated history", async (
   const executedSql = [];
   const logMessages = [];
   const integrityChecks = [];
+  let poolOptions;
 
   const connection = {
     async query(sql) {
@@ -579,6 +618,10 @@ test("applies pending migrations in order and verifies updated history", async (
   };
 
   class FakePool {
+    constructor(options) {
+      poolOptions = options;
+    }
+
     async connect() {
       return connection;
     }
@@ -594,7 +637,12 @@ test("applies pending migrations in order and verifies updated history", async (
       "--target", approvedTarget,
       "--confirm-target", approvedTarget
     ],
-    env: { DATABASE_URL: approvedDatabaseUrl },
+    env: {
+      DATABASE_URL: approvedDatabaseUrl.replace(
+        "sslmode=verify-full",
+        "sslmode=require&channel_binding=require"
+      )
+    },
     fileSystem: {
       existsSync() {
         return true;
@@ -616,6 +664,12 @@ test("applies pending migrations in order and verifies updated history", async (
   });
 
   assert.equal(migrationStage, 2);
+  assert.equal(
+    poolOptions.connectionString,
+    approvedDatabaseUrl + "&channel_binding=require"
+  );
+  assert.equal(poolOptions.enableChannelBinding, true);
+  assert.equal(poolOptions.connectionTimeoutMillis, 10000);
   assert.deepEqual(executedSql, [
     "SQL for 002_business_listing_moderation.sql",
     "SQL for 003_admin_login_rate_limits.sql"
@@ -637,6 +691,374 @@ test("applies pending migrations in order and verifies updated history", async (
   assert.ok(logMessages.includes("Applying migration: 003_admin_login_rate_limits"));
   assert.ok(logMessages.includes("Migration applied successfully: 003_admin_login_rate_limits"));
   assert.ok(logMessages.includes("All approved migrations are applied."));
+  assert.equal(releaseCalled, true);
+  assert.equal(poolEndCalled, true);
+});
+
+test("releases connection and closes pool when migration history bootstrap fails", async () => {
+  let releaseCalled = false;
+  let poolEndCalled = false;
+
+  const connection = {
+    async query(sql) {
+      if (sql.includes("to_regclass('public.businesses')")) {
+        return { rows: [{ table_name: "businesses" }] };
+      }
+
+      throw new Error(`Unexpected query: ${sql}`);
+    },
+
+    release() {
+      releaseCalled = true;
+    }
+  };
+
+  class FakePool {
+    async connect() {
+      return connection;
+    }
+
+    async end() {
+      poolEndCalled = true;
+    }
+  }
+
+  await assert.rejects(
+    main({
+      args: [
+        "--apply",
+        "--target", approvedTarget,
+        "--confirm-target", approvedTarget
+      ],
+      env: { DATABASE_URL: approvedDatabaseUrl },
+      fileSystem: {
+        existsSync() {
+          return true;
+        },
+        readFileSync(filePath) {
+          return `SQL for ${path.basename(filePath)}`;
+        }
+      },
+      PoolClass: FakePool,
+      bootstrapHistory: async () => {
+        throw new Error("Simulated migration history bootstrap failure.");
+      },
+      validateIntegrity: async () => {
+        throw new Error("Integrity validation must not run.");
+      },
+      logger: { log() {} }
+    }),
+    /Simulated migration history bootstrap failure/
+  );
+
+  assert.equal(releaseCalled, true);
+  assert.equal(poolEndCalled, true);
+});
+
+test("releases connection and closes pool when migration SQL fails", async () => {
+  let releaseCalled = false;
+  let poolEndCalled = false;
+  const executedSql = [];
+  const logMessages = [];
+
+  const connection = {
+    async query(sql) {
+      if (sql.includes("to_regclass('public.businesses')")) {
+        return { rows: [{ table_name: "businesses" }] };
+      }
+
+      if (sql.includes("to_regclass('public.schema_migrations')")) {
+        return { rows: [{ table_name: "schema_migrations" }] };
+      }
+
+      if (sql.includes("SELECT version FROM public.schema_migrations")) {
+        return {
+          rows: [{ version: "001_accounts_and_spotlight" }]
+        };
+      }
+
+      executedSql.push(sql);
+      throw new Error("Simulated migration SQL failure.");
+    },
+
+    release() {
+      releaseCalled = true;
+    }
+  };
+
+  class FakePool {
+    async connect() {
+      return connection;
+    }
+
+    async end() {
+      poolEndCalled = true;
+    }
+  }
+
+  await assert.rejects(
+    main({
+      args: [
+        "--apply",
+        "--target", approvedTarget,
+        "--confirm-target", approvedTarget
+      ],
+      env: { DATABASE_URL: approvedDatabaseUrl },
+      fileSystem: {
+        existsSync() {
+          return true;
+        },
+        readFileSync(filePath) {
+          return `SQL for ${path.basename(filePath)}`;
+        }
+      },
+      PoolClass: FakePool,
+      bootstrapHistory: async () => ({ created: false }),
+      validateIntegrity: async () => {},
+      logger: {
+        log(message) {
+          logMessages.push(message);
+        }
+      }
+    }),
+    /Simulated migration SQL failure/
+  );
+
+  assert.deepEqual(executedSql, [
+    "SQL for 002_business_listing_moderation.sql"
+  ]);
+  assert.ok(
+    logMessages.includes(
+      "Applying migration: 002_business_listing_moderation"
+    )
+  );
+  assert.ok(
+    !logMessages.includes(
+      "Applying migration: 003_admin_login_rate_limits"
+    )
+  );
+  assert.equal(releaseCalled, true);
+  assert.equal(poolEndCalled, true);
+});
+
+test("closes pool when database connection fails", async () => {
+  let poolEndCalled = false;
+
+  class FakePool {
+    async connect() {
+      throw new Error("Simulated connection failure.");
+    }
+
+    async end() {
+      poolEndCalled = true;
+    }
+  }
+
+  await assert.rejects(
+    main({
+      args: [
+        "--apply",
+        "--target", approvedTarget,
+        "--confirm-target", approvedTarget
+      ],
+      env: { DATABASE_URL: approvedDatabaseUrl },
+      fileSystem: {
+        existsSync() {
+          return true;
+        },
+        readFileSync(filePath) {
+          return `SQL for ${path.basename(filePath)}`;
+        }
+      },
+      PoolClass: FakePool,
+      bootstrapHistory: async () => ({ created: false }),
+      validateIntegrity: async () => {},
+      logger: { log() {} }
+    }),
+    /Simulated connection failure/
+  );
+
+  assert.equal(poolEndCalled, true);
+});
+
+test("releases connection and closes pool when initial integrity validation fails", async () => {
+  let releaseCalled = false;
+  let poolEndCalled = false;
+  let integrityCallCount = 0;
+  const executedSql = [];
+
+  const connection = {
+    async query(sql) {
+      if (sql.includes("to_regclass('public.businesses')")) {
+        return { rows: [{ table_name: "businesses" }] };
+      }
+
+      if (sql.includes("to_regclass('public.schema_migrations')")) {
+        return { rows: [{ table_name: "schema_migrations" }] };
+      }
+
+      if (sql.includes("SELECT version FROM public.schema_migrations")) {
+        return { rows: [{ version: "001_accounts_and_spotlight" }] };
+      }
+
+      executedSql.push(sql);
+      throw new Error(`Unexpected query: ${sql}`);
+    },
+
+    release() {
+      releaseCalled = true;
+    }
+  };
+
+  class FakePool {
+    async connect() {
+      return connection;
+    }
+
+    async end() {
+      poolEndCalled = true;
+    }
+  }
+
+  await assert.rejects(
+    main({
+      args: [
+        "--apply",
+        "--target", approvedTarget,
+        "--confirm-target", approvedTarget
+      ],
+      env: { DATABASE_URL: approvedDatabaseUrl },
+      fileSystem: {
+        existsSync() {
+          return true;
+        },
+        readFileSync(filePath) {
+          return `SQL for ${path.basename(filePath)}`;
+        }
+      },
+      PoolClass: FakePool,
+      bootstrapHistory: async () => ({ created: false }),
+      validateIntegrity: async () => {
+        integrityCallCount += 1;
+        throw new Error("Simulated initial integrity validation failure.");
+      },
+      logger: { log() {} }
+    }),
+    /Simulated initial integrity validation failure/
+  );
+
+  assert.equal(integrityCallCount, 1);
+  assert.deepEqual(executedSql, []);
+  assert.equal(releaseCalled, true);
+  assert.equal(poolEndCalled, true);
+});
+
+test("stops and cleans up when post-migration integrity validation fails", async () => {
+  let migrationStage = 0;
+  let integrityCallCount = 0;
+  let releaseCalled = false;
+  let poolEndCalled = false;
+  const executedSql = [];
+  const integrityVersions = [];
+  const logMessages = [];
+
+  const connection = {
+    async query(sql) {
+      if (sql.includes("to_regclass('public.businesses')")) {
+        return { rows: [{ table_name: "businesses" }] };
+      }
+
+      if (sql.includes("to_regclass('public.schema_migrations')")) {
+        return { rows: [{ table_name: "schema_migrations" }] };
+      }
+
+      if (sql.includes("SELECT version FROM public.schema_migrations")) {
+        const versions = migrationStage === 0
+          ? ["001_accounts_and_spotlight"]
+          : [
+              "001_accounts_and_spotlight",
+              "002_business_listing_moderation"
+            ];
+
+        return { rows: versions.map((version) => ({ version })) };
+      }
+
+      executedSql.push(sql);
+      migrationStage += 1;
+      return { rows: [] };
+    },
+
+    release() {
+      releaseCalled = true;
+    }
+  };
+
+  class FakePool {
+    async connect() {
+      return connection;
+    }
+
+    async end() {
+      poolEndCalled = true;
+    }
+  }
+
+  await assert.rejects(
+    main({
+      args: [
+        "--apply",
+        "--target", approvedTarget,
+        "--confirm-target", approvedTarget
+      ],
+      env: { DATABASE_URL: approvedDatabaseUrl },
+      fileSystem: {
+        existsSync() {
+          return true;
+        },
+        readFileSync(filePath) {
+          return `SQL for ${path.basename(filePath)}`;
+        }
+      },
+      PoolClass: FakePool,
+      bootstrapHistory: async () => ({ created: false }),
+      validateIntegrity: async (connectionArg, versions) => {
+        integrityCallCount += 1;
+        integrityVersions.push([...versions]);
+
+        if (integrityCallCount === 2) {
+          throw new Error("Simulated post-migration integrity failure.");
+        }
+      },
+      logger: {
+        log(message) {
+          logMessages.push(message);
+        }
+      }
+    }),
+    /Simulated post-migration integrity failure/
+  );
+
+  assert.equal(integrityCallCount, 2);
+  assert.deepEqual(integrityVersions, [
+    ["001_accounts_and_spotlight"],
+    [
+      "001_accounts_and_spotlight",
+      "002_business_listing_moderation"
+    ]
+  ]);
+  assert.deepEqual(executedSql, [
+    "SQL for 002_business_listing_moderation.sql"
+  ]);
+  assert.ok(
+    !logMessages.includes(
+      "Migration applied successfully: 002_business_listing_moderation"
+    )
+  );
+  assert.ok(
+    !logMessages.includes(
+      "Applying migration: 003_admin_login_rate_limits"
+    )
+  );
   assert.equal(releaseCalled, true);
   assert.equal(poolEndCalled, true);
 });

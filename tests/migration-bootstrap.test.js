@@ -97,13 +97,19 @@ function makeConnection(options = {}) {
 
       if (normalized.includes("FROM pg_constraint")) {
         const expected = params[0] === "businesses" ? "id" : "version";
+        const columns = (
+          options.badPrimaryKey ||
+          (options.badHistoryPrimaryKey && params[0] === "schema_migrations")
+        )
+          ? ["wrong_column"]
+          : [expected];
+
         return {
-          rows: (
-            options.badPrimaryKey ||
-            (options.badHistoryPrimaryKey && params[0] === "schema_migrations")
-          )
-            ? [{ columns: ["wrong_column"] }]
-            : [{ columns: [expected] }]
+          rows: [{
+            columns: normalized.includes("att.attname::text")
+              ? columns
+              : `{${columns.join(",")}}`
+          }]
         };
       }
 
@@ -151,6 +157,23 @@ test("creates migration history for a valid empty baseline", async () => {
   assert.equal(
     connection.queries.at(-1).sql,
     "COMMIT"
+  );
+});
+
+test("refuses to bootstrap when the businesses table is missing and rolls back", async () => {
+  const connection = makeConnection({ tables: [] });
+
+  await assert.rejects(
+    bootstrapMigrationHistory(connection),
+    /businesses table is missing/
+  );
+
+  assert.equal(connection.queries.at(-1).sql, "ROLLBACK");
+  assert.equal(
+    connection.queries.some((query) =>
+      query.sql.startsWith("CREATE TABLE public.schema_migrations")
+    ),
+    false
   );
 });
 
